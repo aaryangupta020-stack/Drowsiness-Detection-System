@@ -1,0 +1,326 @@
+import cv2 as cv
+import mediapipe as mp
+import math
+import threading
+import time
+from collections import deque
+import numpy as np
+import requests
+
+fps = 30
+cooldown_frames = fps*10  # fps x time in seconds (multipling by fps)
+last_time_message = 0
+TOKEN = "8434610781:AAEgDrkjJ9Ev4WdOxA2HmeCKIDZLTId3lHg"
+CHAT_ID = "8365876962"
+MESSAGE = "sleeping"
+
+USE_LIVE_VIDEO = True  # Set to False to use video file
+VIDEO_FILE_PATH = "drowsiness_test.mp4"  # Path to your video file
+
+EAR_THRESHOLD = 0.25  # Eye Aspect Ratio threshold (lower = more sensitive)
+MAR_THRESHOLD = 0.6   # Mouth Aspect Ratio threshold for yawn detection
+HEAD_PITCH_THRESHOLD = -170  # Head down angle threshold in degrees
+
+EYE_CLOSED_FRAMES_THRESHOLD = 25  # Number of consecutive frames for drowsiness
+YAWN_FRAMES_THRESHOLD = 15  # Number of consecutive frames for yawn detection
+
+# PERCLOS parameters (Percentage of Eye Closure)
+PERCLOS_WINDOW_SECONDS = 3  # Time window for PERCLOS calculation
+PERCLOS_THRESHOLD = 0.50  # 20% threshold for drowsiness
+
+# Alarm settings
+ALARM_DURATION = 0.25  # Duration of each beep in seconds
+ALARM_COOLDOWN = 3.0  # Cooldown period between alarms
+
+mp_face_mesh = mp.solutions.face_mesh
+face_mesh = mp_face_mesh.FaceMesh(
+    max_num_faces=1,
+    refine_landmarks=True,
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5
+)
+
+if USE_LIVE_VIDEO:
+    video_capture = cv.VideoCapture(0)
+    video_capture.set(cv.CAP_PROP_FRAME_WIDTH, 640)
+    video_capture.set(cv.CAP_PROP_FRAME_HEIGHT, 480)
+    video_capture.set(cv.CAP_PROP_FPS, 30)
+    video_capture.set(cv.CAP_PROP_BUFFERSIZE, 1)
+else:
+    video_capture = cv.VideoCapture(VIDEO_FILE_PATH)
+
+if not video_capture.isOpened():
+    print("Error: Could not access video source")
+    exit()
+
+video_fps = video_capture.get(cv.CAP_PROP_FPS)
+if video_fps == 0:
+    video_fps = fps
+perclos_window_frames = int(video_fps * PERCLOS_WINDOW_SECONDS)
+
+eye_closed_frames = 0
+yawn_frames = 0
+alarm_active = False
+last_alarm_time = 0
+
+perclos_history = deque(maxlen=perclos_window_frames)
+
+LEFT_EYE_INDICES = [33, 160, 158, 133, 153, 144]
+RIGHT_EYE_INDICES = [362, 385, 387, 263, 373, 380]
+
+MOUTH_INDICES = {
+    'outer_top': 13,
+    'outer_bottom': 14,
+    'inner_top': 12,
+    'inner_bottom': 15,
+    'left': 78,
+    'right': 308,
+    'top_1': 11,
+    'top_2': 302,
+    'bottom_1': 16,
+    'bottom_2': 17
+}
+
+NOSE_TIP = 1
+CHIN = 152
+LEFT_EYE_CORNER = 33
+RIGHT_EYE_CORNER = 263
+LEFT_MOUTH = 61
+RIGHT_MOUTH = 291
+
+def play_alarm():
+    """Non-blocking alarm function using threading"""
+    try:
+        import winsound
+        frequency = 1000
+        duration = int(ALARM_DURATION * 1000)
+        for _ in range(2):
+            winsound.Beep(frequency, duration)
+            time.sleep(0.1)
+    except ImportError:
+        print("\a" * 3)
+        time.sleep(ALARM_DURATION)
+
+def trigger_alarm():
+    global alarm_active, last_alarm_time
+
+    current_time = time.time()
+    if current_time - last_alarm_time >= ALARM_COOLDOWN:
+        alarm_thread = threading.Thread(target=play_alarm, daemon=True)
+        alarm_thread.start()
+        alarm_active = True
+        last_alarm_time = current_time
+
+def calculate_EAR(eye_landmarks):
+    p1, p2, p3, p4, p5, p6 = eye_landmarks
+    vertical_1 = math.dist(p2, p6)
+    vertical_2 = math.dist(p3, p5)
+    horizontal = math.dist(p1, p4)
+    if horizontal < 0.001:
+        return 0.0
+
+    ear = (vertical_1 + vertical_2) / (2.0 * horizontal)
+    return ear
+
+def calculate_MAR(mouth_landmarks_dict):
+    outer_top = mouth_landmarks_dict['outer_top']
+    outer_bottom = mouth_landmarks_dict['outer_bottom']
+    inner_top = mouth_landmarks_dict['inner_top']
+    inner_bottom = mouth_landmarks_dict['inner_bottom']
+    left = mouth_landmarks_dict['left']
+    right = mouth_landmarks_dict['right']
+    vertical_1 = math.dist(outer_top, outer_bottom)
+    vertical_2 = math.dist(inner_top, inner_bottom)
+    horizontal = math.dist(left, right)
+    if horizontal < 0.001:
+        return 0.0
+
+    mar = (vertical_1 + vertical_2) / (2.0 * horizontal)
+    return mar
+
+def estimate_head_pose(face_landmarks, w, h):
+    image_points = np.array([
+        (face_landmarks.landmark[NOSE_TIP].x * w, face_landmarks.landmark[NOSE_TIP].y * h),
+        (face_landmarks.landmark[CHIN].x * w, face_landmarks.landmark[CHIN].y * h),
+        (face_landmarks.landmark[LEFT_EYE_CORNER].x * w, face_landmarks.landmark[LEFT_EYE_CORNER].y * h),
+        (face_landmarks.landmark[RIGHT_EYE_CORNER].x * w, face_landmarks.landmark[RIGHT_EYE_CORNER].y * h),
+        (face_landmarks.landmark[LEFT_MOUTH].x * w, face_landmarks.landmark[LEFT_MOUTH].y * h),
+        (face_landmarks.landmark[RIGHT_MOUTH].x * w, face_landmarks.landmark[RIGHT_MOUTH].y * h)
+    ], dtype="double")
+    model_points = np.array([
+        (0.0, 0.0, 0.0),             # Nose tip
+        (0.0, -330.0, -65.0),        # Chin
+        (-225.0, 170.0, -135.0),     # Left eye corner
+        (225.0, 170.0, -135.0),      # Right eye corner
+        (-150.0, -150.0, -125.0),    # Left mouth corner
+        (150.0, -150.0, -125.0)      # Right mouth corner
+    ])
+
+    focal_length = w
+    center = (w / 2, h / 2)
+    camera_matrix = np.array([
+        [focal_length, 0, center[0]],
+        [0, focal_length, center[1]],
+        [0, 0, 1]
+    ], dtype="double")
+    dist_coeffs = np.zeros((4, 1))
+    success, rotation_vector, translation_vector = cv.solvePnP(
+        model_points, image_points, camera_matrix, dist_coeffs, flags=cv.SOLVEPNP_ITERATIVE
+    )
+
+    if not success:
+        return 0, 0, 0
+    rotation_matrix, _ = cv.Rodrigues(rotation_vector)
+    sy = math.sqrt(rotation_matrix[0, 0] ** 2 + rotation_matrix[1, 0] ** 2)
+
+    singular = sy < 1e-6
+
+    if not singular:
+        pitch = math.atan2(rotation_matrix[2, 1], rotation_matrix[2, 2])
+        yaw = math.atan2(-rotation_matrix[2, 0], sy)
+        roll = math.atan2(rotation_matrix[1, 0], rotation_matrix[0, 0])
+    else:
+        pitch = math.atan2(-rotation_matrix[1, 2], rotation_matrix[1, 1])
+        yaw = math.atan2(-rotation_matrix[2, 0], sy)
+        roll = 0
+    pitch = math.degrees(pitch)
+    yaw = math.degrees(yaw)
+    roll = math.degrees(roll)
+
+    return pitch, yaw, roll
+
+def calculate_perclos(perclos_history):
+    if len(perclos_history) == 0:
+        return 0.0
+
+    closed_frames = sum(perclos_history)
+    total_frames = len(perclos_history)
+
+    return (closed_frames / total_frames) * 100
+
+print("Starting Drowsiness Detection System...")
+print(f"Video Source: {'Live Camera' if USE_LIVE_VIDEO else VIDEO_FILE_PATH}")
+print("Press 'q' to quit")
+
+frame_count = 0
+start_time = time.time()
+
+while True:
+    ret, frame = video_capture.read()
+    if not ret:
+        if USE_LIVE_VIDEO:
+            print("Error: Cannot read from camera")
+            break
+        else:
+            video_capture.set(cv.CAP_PROP_POS_FRAMES, 0)
+            continue
+
+    frame_count += 1
+    if USE_LIVE_VIDEO:
+        frame = cv.flip(frame, 1)
+    rgb_frame = cv.cvtColor(frame, cv.COLOR_BGR2RGB)
+    results = face_mesh.process(rgb_frame)
+    eyes_closed = False
+    yawning = False
+    head_down = False
+    drowsy = False
+
+    if results.multi_face_landmarks:
+        for face_landmarks in results.multi_face_landmarks:
+            h, w, _ = frame.shape
+            left_eye = [(int(face_landmarks.landmark[i].x * w),
+                        int(face_landmarks.landmark[i].y * h)) for i in LEFT_EYE_INDICES]
+            right_eye = [(int(face_landmarks.landmark[i].x * w),
+                         int(face_landmarks.landmark[i].y * h)) for i in RIGHT_EYE_INDICES]
+            for (x, y) in left_eye + right_eye:
+                cv.circle(frame, (x, y), 2, (0, 255, 0), -1)
+            left_EAR = calculate_EAR(left_eye)
+            right_EAR = calculate_EAR(right_eye)
+            avg_EAR = (left_EAR + right_EAR) / 2.0
+            eyes_closed = avg_EAR < EAR_THRESHOLD
+            mouth_landmarks_dict = {}
+            for key, idx in MOUTH_INDICES.items():
+                mouth_landmarks_dict[key] = (
+                    int(face_landmarks.landmark[idx].x * w),
+                    int(face_landmarks.landmark[idx].y * h)
+                )
+            for coord in mouth_landmarks_dict.values():
+                cv.circle(frame, coord, 2, (0, 255, 255), -1)
+            mar = calculate_MAR(mouth_landmarks_dict)
+            yawning = mar > MAR_THRESHOLD
+            pitch, yaw, roll = estimate_head_pose(face_landmarks, w, h)
+            head_down = 0 > pitch > HEAD_PITCH_THRESHOLD
+            if eyes_closed or head_down:
+                eye_closed_frames += 1
+            else:
+                eye_closed_frames = max(0, eye_closed_frames - 2)
+
+            if yawning:
+                yawn_frames += 1
+            else:
+                yawn_frames = max(0, yawn_frames - 1)
+            perclos_history.append(1 if eyes_closed else 0)
+            perclos = calculate_perclos(perclos_history)
+            drowsy = (
+                eye_closed_frames > EYE_CLOSED_FRAMES_THRESHOLD or
+                yawn_frames > YAWN_FRAMES_THRESHOLD or
+                perclos > (PERCLOS_THRESHOLD * 100)
+            )
+            if drowsy:
+                trigger_alarm()
+                last_time_message+=1
+                if last_time_message>cooldown_frames:
+                    last_time_message = 0
+                    eye_closed_frames = 0
+                    yawn_frames = 0
+                    perclos_history.clear()
+                    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+                    params = {"chat_id": CHAT_ID, "text": MESSAGE}
+                    requests.get(url, params=params)
+                    print("send message")
+            else:
+                last_time_message = 0
+                alarm_active = False
+            x_coords = [int(lm.x * w) for lm in face_landmarks.landmark]
+            y_coords = [int(lm.y * h) for lm in face_landmarks.landmark]
+            x_min, x_max = min(x_coords), max(x_coords)
+            y_min, y_max = min(y_coords), max(y_coords)
+            box_color = (0, 0, 255) if drowsy else (0, 255, 0)
+            cv.rectangle(frame, (x_min, y_min), (x_max, y_max), box_color, 2)
+            y_offset = 30
+            line_height = 30
+            status = "DROWSY!" if drowsy else "ALERT"
+            status_color = (0, 0, 255) if drowsy else (0, 255, 0)
+            cv.putText(frame, f"Status: {status}", (10, y_offset),
+                      cv.FONT_HERSHEY_SIMPLEX, 0.7, status_color, 2)
+            y_offset += line_height
+            head_color = (0, 0, 255) if head_down else (0, 255, 0)
+            cv.putText(frame, f"tilt: {pitch:.1f}", (10, y_offset),
+                      cv.FONT_HERSHEY_SIMPLEX, 0.6, head_color, 2)
+            y_offset += line_height
+            cv.putText(frame, f"Yaw: {yaw:.1f}", (10, y_offset),
+                      cv.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+            y_offset += line_height
+            perclos_color = (0, 0, 255) if perclos > (PERCLOS_THRESHOLD * 100) else (0, 255, 0)
+            cv.putText(frame, f"Eye close/time: {perclos:.1f}%", (10, y_offset),
+                      cv.FONT_HERSHEY_SIMPLEX, 0.6, perclos_color, 2)
+            y_offset += line_height
+            cv.putText(frame, f"Time unit message: {(cooldown_frames//fps)-(last_time_message//fps)}", 
+                      (10, y_offset), cv.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 1)
+
+    else:
+        cv.putText(frame, "No face detected", (10, 30),
+                  cv.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        eye_closed_frames = 0
+        yawn_frames = 0
+    elapsed_time = time.time() - start_time
+    fps = frame_count / elapsed_time if elapsed_time > 0 else 0
+    cv.putText(frame, f"FPS: {fps:.1f}", (frame.shape[1] - 150, 30),
+              cv.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+    cv.imshow("Enhanced Drowsiness Detection System", frame)
+    key = cv.waitKey(1) & 0xFF
+    if key == ord('q') or cv.getWindowProperty('Enhanced Drowsiness Detection System', cv.WND_PROP_VISIBLE) < 1:
+        break
+video_capture.release()
+cv.destroyAllWindows()
+print("System stopped.")
